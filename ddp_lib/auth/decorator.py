@@ -1,5 +1,6 @@
 from functools import wraps
 from flask import request
+from loguru import logger
 from ddp_lib.auth.auth_helper import AuthHelper
 
 ROUTES_TO_SKIP = [
@@ -28,14 +29,13 @@ def token_required(roles=None):
             if request.path in ROUTES_TO_SKIP or "swagger" in request.path or request.method == "OPTIONS":
                 return f(*args, **kwargs)
 
+            # Only the token check is guarded: an error raised by the route itself must
+            # reach Flask (500, or the code of an abort), not become a 401.
             try:
                 if 'Authorization' not in request.headers:
                     return {"message": "Token is missing"}, 401
 
-                # Fetch logged-in user data
                 data, status = AuthHelper.get_logged_in_user(request)
-
-                # Log the URL and token
                 if status != 200:
                     return {"message": "Invalid token"}, 401
 
@@ -43,17 +43,13 @@ def token_required(roles=None):
                 if token is None:
                     return {"message": "Token is missing"}, 401
 
-                # Check if the token has the required role
-                if not roles:
-                    return f(*args, **kwargs)
-
-                user_role = token.get('role')
-                if user_role not in roles:
+                if roles and token.get('role') not in roles:
                     return {"message": "Permission denied"}, 403
+            except Exception:
+                # The details go to the log only: they can name internal hosts or queries.
+                logger.exception("Token check failed")
+                return {"message": "Authentication error"}, 401
 
-                return f(*args, **kwargs)
-
-            except Exception as e:
-                return {"message": f"Authentication error: {str(e)}"}, 401
+            return f(*args, **kwargs)
         return decorated_function
     return decorator
