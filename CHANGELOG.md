@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1 - 2026-12-07
+
+Fixes from the KAN-20 end-to-end tests. No new dependencies.
+
+- Validate an index definition before saving any intent: an unknown column or
+  other invalid definition raises `ValueError("Invalid index definition: ...")`
+  and leaves nothing behind.
+- Withdraw a create that fails permanently while building (SQLSTATE classes 22,
+  23 and 42, e.g. `UNIQUE` on duplicate values): the intent becomes a deletion,
+  no invalid index is left, and the dataset is no longer stuck in repair.
+- Clear the `index_reload` snapshot once a reconcile is verified, and let the
+  inventory import accept datasets whose finished reload was left by 0.3.0.
+- Deleting an imported index that was never stamped as owned now releases it:
+  the physical index stays, unmanaged, and later reconciles ignore it.
+- Index repair errors now record the PostgreSQL error code.
+
 ## 0.3.0 - 2026-11-27
 
 Dataset index lifecycle for the KAN-20 epic (KAN-21 to KAN-27). New runtime
