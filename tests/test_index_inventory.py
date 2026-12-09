@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -222,10 +223,22 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("old_source_name", observed)
         self.assertEqual(report["summary"]["physical_indexes"], 8)
         prepared = inventory.prepare_inventory(report)
-        selected = {i["index_name"] for i in prepared["items"] if i["approved"]}
+        selected = {
+            i["index_name"]: i["review"] for i in prepared["items"] if i["approved"]
+        }
         # A partition leaf is an ordinary table, but its attached index is owned
         # by the parent tree and must be left for an explicit tree review.
-        self.assertEqual(selected, {"manual", "expression_partial", "view_index"})
+        # The unstamped index matching the reference's source policy is adopted
+        # for that policy, never imported as a secondary index.
+        self.assertEqual(
+            selected,
+            {
+                "manual": "selected_existing_secondary",
+                "expression_partial": "selected_existing_secondary",
+                "view_index": "selected_existing_secondary",
+                "old_source_name": "selected_source_adoption",
+            },
+        )
         self.assertLessEqual(
             report["extraction_started_at"], report["extraction_completed_at"]
         )
@@ -542,6 +555,95 @@ class InventoryTests(unittest.TestCase):
             ["manual"],
         )
         self.assertEqual(self.apply(report).retired, 0)
+
+    def source_manager(self):
+        connect = lambda: psycopg2.connect(os.environ["QUEUE_TEST_POSTGRES_DSN"])
+        return DatasetIndexes(
+            self.db,
+            lambda schema: SimpleNamespace(get_connection=connect),
+            inventory.explicit_schema,
+        )
+
+    def test_legacy_source_index_adoption_is_reviewed_metadata_then_stamped(self):
+        legacy = f"idx_{self.schema}_data_id"
+        self.cur.execute(f'CREATE INDEX "{legacy}" ON "{self.schema}".data (id)')
+        manager = self.source_manager()
+        with self.assertRaisesRegex(Exception, "explicit adoption"):
+            manager.reconcile(manager.get("REFERENCE", "reference"))
+        physical = inspect_index(self.cur, self.schema, legacy)
+        report = self.review()
+        item = next(i for i in report["items"] if i["index_name"] == legacy)
+        self.assertTrue(item["approved"])
+        self.assertEqual(item["review"], "selected_source_adoption")
+        self.assertTrue(item["source_entry_id"].startswith("source:"))
+        self.assertEqual(report["review_counts"]["selected_source_adoption"], 1)
+        self.statements.clear()
+        result = self.apply(report)
+        self.assertEqual((result.applied, result.adopted), (1, 1))
+        self.assertFalse(
+            any(
+                s.startswith(("CREATE", "DROP", "COMMENT", "ALTER"))
+                for s in self.statements
+            )
+        )
+        self.assertEqual(inspect_index(self.cur, self.schema, legacy), physical)
+        doc = self.db.references.find_one()
+        self.assertEqual(
+            doc["source_index_adoptions"],
+            [
+                dict(
+                    id=item["source_entry_id"],
+                    index_name=legacy,
+                    definition=physical.definition,
+                )
+            ],
+        )
+        self.assertNotIn(
+            legacy, [e["index_name"] for e in doc["secondary_indexes"]]
+        )
+        # A rerun before or after the stamp changes nothing.
+        self.assertEqual(self.apply(report).adopted, 0)
+        manager.reconcile(manager.get("REFERENCE", "reference"))
+        stamped = inspect_index(self.cur, self.schema, legacy)
+        self.assertEqual(stamped.oid, physical.oid)
+        self.assertIn("[ddp-index:v1:", stamped.comment)
+        self.assertEqual(self.apply(report).adopted, 0)
+        self.assertEqual(
+            self.db.references.find_one()["source_index_adoptions"],
+            doc["source_index_adoptions"],
+        )
+
+    def test_source_adoption_requires_the_exact_source_definition(self):
+        legacy = f"idx_{self.schema}_data_id"
+        # Same conventional name, different definition: never adopted.
+        self.cur.execute(f'CREATE INDEX "{legacy}" ON "{self.schema}".data (value)')
+        item = next(
+            i for i in self.review()["items"] if i["index_name"] == legacy
+        )
+        self.assertFalse(item["approved"])
+        self.assertEqual(item["review"], "source_policy")
+        self.assertNotIn("source_entry_id", item)
+
+    def test_source_adoption_rechecks_policy_before_any_write(self):
+        legacy = f"idx_{self.schema}_data_id"
+        self.cur.execute(f'CREATE INDEX "{legacy}" ON "{self.schema}".data (id)')
+        report = self.review()
+        self.db.references.update_one(
+            {"_id": "reference"},
+            {"$set": {"source_indexes": [{"columns": ["id"], "unique": True}]}},
+        )
+        before = self.snapshot()
+        with self.assertRaises(inventory.InventoryError):
+            self.apply(report)
+        self.assertEqual(before, self.snapshot())
+
+    def test_adoption_record_is_protected_from_api_edits(self):
+        self.assertEqual(
+            editable_fields(
+                "references", {"source_index_adoptions": [], "name": "ok"}
+            ),
+            {"name": "ok"},
+        )
 
     def test_crash_after_first_intent_is_resumable_without_ddl_or_overwrite(self):
         self.cur.execute(f'CREATE INDEX second ON "{self.schema}".data (extra)')
