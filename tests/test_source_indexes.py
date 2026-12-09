@@ -8,10 +8,16 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from ddp_lib.dataset_indexes import Dataset, DatasetIndexes, source_entries
-from ddp_lib.index_metadata import IndexConflict, save_intent, delete_intent
+from ddp_lib.index_metadata import (
+    IndexConflict,
+    begin_data,
+    data_committed,
+    save_intent,
+    delete_intent,
+)
 from ddp_lib.index_sql import parse_index
-from ddp_lib.postgres_indexes import inspect_index, index_ready, list_indexes
-from ddp_lib.secondary_indexes import IndexRepairError, apply_entry, owns
+from ddp_lib.postgres_indexes import PhysicalIndex, inspect_index, index_ready, list_indexes
+from ddp_lib.secondary_indexes import IndexRepairError, apply_entry, owns, receipt
 
 
 def target(policies, secondary=()):
@@ -113,6 +119,78 @@ class SourcePolicyTests(unittest.TestCase):
             )
 
 
+class LegacySourceAdoptionTests(unittest.TestCase):
+    """A pre-KAN-20 source index is adopted only after a reviewed I06 record."""
+
+    name = "idx_schema_table_a"
+
+    def legacy(self, columns="a", **changes):
+        values = dict(
+            oid=1,
+            schema="schema",
+            table="table",
+            index_name=self.name,
+            definition=f'CREATE INDEX {self.name} ON schema."table" USING btree ({columns})',
+            valid=True,
+            ready=True,
+            primary=False,
+            constraint_owned=False,
+            relation_kind="r",
+            comment=None,
+        )
+        values.update(changes)
+        return PhysicalIndex(**values)
+
+    def entry(self, physical, adoptions=None):
+        dataset = target([{"columns": ["a"]}])
+        if adoptions is not None:
+            dataset.document["source_index_adoptions"] = adoptions
+        return source_entries(dataset, [physical])[0]
+
+    def record(self, physical, **changes):
+        entry_id = self.entry(physical)["id"]
+        return [dict(dict(id=entry_id, index_name=self.name, definition=physical.definition), **changes)]
+
+    def test_unrecorded_legacy_index_is_bound_but_not_adopted(self):
+        entry = self.entry(self.legacy())
+        self.assertEqual(entry["index_name"], self.name)
+        self.assertFalse(entry["adopt"])
+
+    def test_recorded_identical_valid_legacy_index_is_adopted(self):
+        physical = self.legacy()
+        entry = self.entry(physical, self.record(physical))
+        self.assertEqual(entry["index_name"], self.name)
+        self.assertTrue(entry["adopt"])
+
+    def test_record_must_match_entry_name_definition_and_validity(self):
+        physical = self.legacy()
+        for adoptions in (
+            self.record(physical, id="source:other"),
+            self.record(physical, index_name="other_name"),
+            self.record(
+                physical,
+                definition=f'CREATE UNIQUE INDEX {self.name} ON schema."table" USING btree (a)',
+            ),
+        ):
+            self.assertFalse(self.entry(physical, adoptions)["adopt"])
+        for changed in (self.legacy(valid=False), self.legacy(ready=False)):
+            self.assertFalse(self.entry(changed, self.record(physical))["adopt"])
+
+    def test_owned_index_needs_no_adoption_and_foreign_receipt_is_not_bound(self):
+        physical = self.legacy()
+        entry = self.entry(physical)
+        stamped = self.legacy(comment="[ddp-index:v1:" + receipt(entry, physical) + "]")
+        self.assertFalse(self.entry(stamped, self.record(physical))["adopt"])
+        foreign = self.legacy(comment="[ddp-index:v1:another]")
+        self.assertFalse(self.entry(foreign, self.record(physical))["adopt"])
+
+    def test_malformed_adoption_records_are_explicit(self):
+        physical = self.legacy()
+        for adoptions in ("x", ["x"], [dict(id="source:x", index_name=self.name)]):
+            with self.assertRaises(ValueError):
+                self.entry(physical, adoptions)
+
+
 @unittest.skipUnless(
     os.getenv("QUEUE_TEST_POSTGRES_DSN") and os.getenv("QUEUE_TEST_MONGO_URI"),
     "Set QUEUE_TEST_POSTGRES_DSN and QUEUE_TEST_MONGO_URI to disposable databases",
@@ -199,6 +277,67 @@ class SourcePolicyDatabaseTests(unittest.TestCase):
         apply_entry(self.cursor, dict(bound, adopt=True), self.schema, "data")
         self.manager.reconcile(target)
         self.assertEqual(len(list_indexes(self.cursor, self.schema, "data")), 3)
+
+    def record_adoption(self, name):
+        entry = self.manager.source_policy(self.target(), self.connection)[0]
+        self.assertEqual(entry["index_name"], name)
+        self.assertFalse(entry["adopt"])
+        self.db.references.update_one(
+            {"_id": "reference"},
+            {
+                "$set": {
+                    "source_index_adoptions": [
+                        dict(
+                            id=entry["id"],
+                            index_name=name,
+                            definition=self.physical(name).definition,
+                        )
+                    ]
+                }
+            },
+        )
+
+    def test_recorded_legacy_source_index_is_stamped_in_place(self):
+        target = self.target([{"columns": ["a_b"]}])
+        legacy = f"idx_{self.schema}_data_a_b"
+        self.cursor.execute(f'CREATE INDEX "{legacy}" ON {self.table} (a_b)')
+        oid = self.physical(legacy).oid
+        with self.assertRaisesRegex(IndexRepairError, "explicit adoption"):
+            self.manager.reconcile(target)
+        self.record_adoption(legacy)
+        self.manager.reconcile(self.target())
+        entry = self.manager.source_policy(self.target(), self.connection)[0]
+        self.assertEqual(self.physical(legacy).oid, oid)
+        self.assertTrue(owns(entry, self.physical(legacy)))
+        self.assertFalse(entry["adopt"])
+        self.assertEqual(len(list_indexes(self.cursor, self.schema, "data")), 1)
+
+    def test_recorded_legacy_source_index_survives_first_full_reload(self):
+        self.target([{"columns": ["a_b"]}])
+        legacy = f"idx_{self.schema}_data_a_b"
+        self.cursor.execute(f'CREATE INDEX "{legacy}" ON {self.table} (a_b)')
+
+        def prepare():
+            begin_data(self.db.references, "reference", "attempt")
+            connection = self.connect()
+            try:
+                result = self.manager.prepare_reload(self.target(), connection, "attempt")
+                connection.commit()
+                return result
+            finally:
+                connection.close()
+
+        # Upgraded installs failed here at the end of their first full sync.
+        with self.assertRaisesRegex(IndexConflict, "explicit adoption"):
+            prepare()
+        self.assertIsNotNone(self.physical(legacy))
+        self.record_adoption(legacy)
+        self.assertEqual(prepare().dropped, (legacy,))
+        data_committed(self.db.references, "reference", "attempt")
+        self.manager.reconcile(self.target())
+        entry = self.manager.source_policy(self.target(), self.connection)[0]
+        self.assertEqual(entry["index_name"], legacy)
+        self.assertTrue(owns(entry, self.physical(legacy)))
 
     def test_secondary_equivalent_and_receipt_never_become_source(self):
         sql = f"CREATE INDEX secondary ON {self.table} (id)"

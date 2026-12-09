@@ -34,7 +34,8 @@ def source_entries(dataset, physical=()):
 
     The name can change. The identity is the column list, in order, plus unique or not.
     An older index can be kept only when it has the same columns and is not a secondary index.
-    An older index without a DDP stamp still needs an explicit adoption.
+    An older index without a DDP stamp still needs an explicit adoption: a reviewed
+    I06 import records it in ``source_index_adoptions`` (see ``adoption_recorded``).
     """
     # Populations and cleaned tables do not use this list.
     if dataset.kind != "REFERENCE":
@@ -162,6 +163,16 @@ def source_entries(dataset, physical=()):
         if actual:
             name = actual.index_name
             sql = definition.render(name=name, concurrently=False)
+            # Adopt an unstamped legacy index only when a reviewed import recorded
+            # this exact entry, name and definition, and the index is usable. The
+            # lifecycle still compares the canonical definition before stamping.
+            if (
+                actual.valid
+                and actual.ready
+                and not lifecycle.owns(entry, actual)
+                and adoption_recorded(dataset.document, entry["id"], actual, definition)
+            ):
+                entry = dict(entry, adopt=True)
         else:
             # Temporary removal must not forget a previously bound source name.
             # Current policy identities win: this cannot resurrect deleted policy.
@@ -189,6 +200,31 @@ def source_entries(dataset, physical=()):
         used.add(name)
         result.append(dict(entry, index_name=name, sql=sql))
     return result
+
+
+def adoption_recorded(document, entry_id, physical, definition):
+    """True when a reviewed I06 import approved adopting this physical index.
+
+    Each record binds the source entry id, the index name and the reviewed
+    catalog definition. A renamed, rebuilt or redefined index no longer matches.
+    """
+    records = document.get("source_index_adoptions")
+    if records is None:
+        return False
+    if not isinstance(records, list):
+        raise ValueError("Source index adoptions must be a list; review source metadata")
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("definition"), str):
+            raise ValueError("Invalid source index adoption record; review source metadata")
+        if record.get("id") != entry_id or record.get("index_name") != physical.index_name:
+            continue
+        reviewed = parse_index(record["definition"])
+        if (
+            reviewed.index_name == physical.index_name
+            and reviewed.signature == lifecycle.catalog_signature(physical, definition)
+        ):
+            return True
+    return False
 
 
 # SQLSTATE classes a retry cannot fix: data exceptions (22), integrity

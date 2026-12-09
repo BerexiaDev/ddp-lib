@@ -13,9 +13,9 @@ from datetime import datetime, timezone
 
 from ddp_lib.dataset_indexes import Dataset, DatasetIndexes, KINDS, source_entries
 from ddp_lib.enums import DataMartSchemas
-from ddp_lib.index_metadata import IndexConflict, save_intent
+from ddp_lib.index_metadata import IndexConflict, expected_revision, save_intent
 from ddp_lib.index_sql import parse_index, quote
-from ddp_lib.postgres_indexes import list_indexes
+from ddp_lib.postgres_indexes import PhysicalIndex, list_indexes
 
 
 FORMAT = "ddp-index-inventory"
@@ -49,6 +49,7 @@ DOCUMENT_FIELDS = (
     "secondary_indexes",
     "secondary_indexes_revision",
     "legacy_indexes_retired",
+    "source_index_adoptions",
 )
 NESTED_FIELDS = {
     "source_indexes": ("name", "columns", "unique", "primary", "source_idxtype"),
@@ -62,6 +63,7 @@ NESTED_FIELDS = {
         "desired_state",
         "revision",
     ),
+    "source_index_adoptions": ("id", "index_name", "definition"),
 }
 
 
@@ -97,6 +99,8 @@ class ImportResult:
     applied: int
     skipped: int
     retired: int
+    # Unstamped legacy source indexes approved for adoption by the next reconcile.
+    adopted: int = 0
 
     def to_dict(self):
         return asdict(self)
@@ -395,6 +399,60 @@ def exclusion(item, datasets, relation):
     return None
 
 
+def source_adoption(item, datasets, relation):
+    """Source entry id when an unstamped legacy index exactly matches source policy.
+
+    Before KAN-20 the sync created source indexes without a DDP ownership stamp.
+    A reviewed import may record their adoption; nothing is stamped here. Only a
+    valid, ready, non-constraint index with one resolved owner, no receipt, and
+    the same definition and name that the source policy itself binds qualifies.
+    """
+    if exclusion(item, datasets, relation) != "source_policy":
+        return None
+    actual = next(
+        i for i in relation["indexes"] if i["index_name"] == item["index_name"]
+    )
+    if actual["ownership_receipt"]:
+        return None
+    owner = owners_for(datasets, item["schema"], item["table"])[0]
+    if owner["dataset_type"] != "REFERENCE":
+        return None
+    # Comments are not exported; a receipt line is enough to keep a stamped
+    # index (of another entry or a secondary) out of the source match.
+    physical = [
+        PhysicalIndex(
+            **{
+                key: index[key]
+                for key in PhysicalIndex.__dataclass_fields__
+                if key != "comment"
+            },
+            comment="[ddp-index:v1:receipt]" if index["ownership_receipt"] else None,
+        )
+        for index in relation["indexes"]
+    ]
+    try:
+        definition = parse_index(actual["definition"])
+        entries = source_entries(
+            Dataset(
+                owner["dataset_type"],
+                None,
+                owner["document"],
+                owner["schema"],
+                owner["table"],
+            ),
+            physical,
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+    for entry in entries:
+        if (
+            entry["index_name"] == item["index_name"]
+            and parse_index(entry["sql"]).signature == definition.signature
+        ):
+            return entry["id"]
+    return None
+
+
 def extract_inventory(database, connection):
     """Read fresh destination state. A shared physical relation is inspected once."""
     started = timestamp()
@@ -578,8 +636,20 @@ def prepare_inventory(report):
     for item in reviewed["items"]:
         relation = relations.get((item["schema"], item["table"]))
         reason = exclusion(item, reviewed["datasets"], relation)
+        source_id = (
+            source_adoption(item, reviewed["datasets"], relation)
+            if reason == "source_policy"
+            else None
+        )
+        if source_id:
+            # Not a secondary import: the reference's source policy keeps owning
+            # it. The import only records that this exact legacy index is adopted.
+            reason = None
+            item["review"] = "selected_source_adoption"
+            item["source_entry_id"] = source_id
+        else:
+            item["review"] = reason or "selected_existing_secondary"
         item["approved"] = reason is None
-        item["review"] = reason or "selected_existing_secondary"
         if reason is None:
             # Explicitly selecting existing SQL may supersede mismatched legacy
             # SQL; the original mismatch remains recorded in both issue lists.
@@ -672,6 +742,47 @@ def validate_import(item, database, connection):
     return target, actual
 
 
+def validate_source_adoption(item, database, connection):
+    owner = current_owner(item, database)
+    doc = database[item["collection"]].find_one({"_id": item["dataset_id"]})
+    target = Dataset(
+        owner["dataset_type"],
+        database[item["collection"]],
+        doc,
+        owner["schema"],
+        owner["table"],
+    )
+    # An existing record wins on rerun, also after reconcile has stamped it.
+    if any(
+        isinstance(r, dict)
+        and r.get("id") == item.get("source_entry_id")
+        and r.get("index_name") == item["index_name"]
+        for r in doc.get("source_index_adoptions") or []
+    ):
+        return target, None
+    definition = parse_index(item["sql"])
+    if (definition.schema, definition.table, definition.index_name) != (
+        item["schema"],
+        item["table"],
+        item["index_name"],
+    ):
+        raise InventoryError("inventory_sql_identity_changed")
+    if doc.get("index_data_ready") is False or _reload_unfinished(doc):
+        raise InventoryError("incomplete_data_attempt_requires_recovery")
+    relation = relation_inventory(connection, item["schema"], item["table"])
+    reason = exclusion(item, [owner], relation)
+    if reason != "source_policy":
+        raise InventoryError(reason or "source_adoption_not_source_policy")
+    if source_adoption(item, [owner], relation) != item.get("source_entry_id"):
+        raise InventoryError("source_adoption_changed")
+    actual = next(
+        i for i in relation["indexes"] if i["index_name"] == item["index_name"]
+    )
+    if parse_index(actual["definition"]).signature != definition.signature:
+        raise InventoryError("catalog_definition_changed")
+    return target, actual
+
+
 def validate_retirement(item, report, database):
     if item.get("collection") != "populations" or not isinstance(
         item.get("dataset_id"), str
@@ -724,13 +835,22 @@ def apply_inventory(report, database, connection):
     }
     if {i["dataset_id"] for i in retirements} != required:
         raise InventoryError("all_population_legacy_retirements_must_be_reviewed")
+    adoptions = [i for i in selected if i.get("review") == "selected_source_adoption"]
+    selected = [i for i in selected if i not in adoptions]
     manager = DatasetIndexes(database, None, explicit_schema)
-    applied, skipped, retired = 0, len(report["items"]) - len(selected), 0
+    applied, skipped, retired, adopted = (
+        0,
+        len(report["items"]) - len(selected) - len(adoptions),
+        0,
+        0,
+    )
     with catalog_session(connection):
         if report.get("environment") != environment_identity(database, connection):
             raise InventoryError("destination_environment_changed")
         for item in selected:
             validate_import(item, database, connection)
+        for item in adoptions:
+            validate_source_adoption(item, database, connection)
         for item in retirements:
             validate_retirement(item, report, database)
         for item in selected:
@@ -753,6 +873,38 @@ def apply_inventory(report, database, connection):
                     only_if_missing=True,
                 )
                 applied += 1
+        for item in adoptions:
+            target, _ = validate_source_adoption(item, database, connection)
+            with manager.guard(target, connection):
+                target, actual = validate_source_adoption(item, database, connection)
+                if actual is None:
+                    skipped += 1
+                    continue
+                doc = target.document
+                records = doc.get("source_index_adoptions")
+                record = dict(
+                    id=item["source_entry_id"],
+                    index_name=item["index_name"],
+                    definition=actual["definition"],
+                )
+                # Metadata only. Reconcile verifies the canonical definition and
+                # writes the ownership stamp; a later policy edit voids the record.
+                query = {
+                    "_id": target.id,
+                    "source_indexes": doc.get("source_indexes", {"$exists": False}),
+                    "secondary_indexes_revision": expected_revision(doc),
+                    "source_index_adoptions": (
+                        {"$eq": records, "$exists": True}
+                        if "source_index_adoptions" in doc
+                        else {"$exists": False}
+                    ),
+                }
+                result = target.collection.update_one(
+                    query, {"$push": {"source_index_adoptions": record}}
+                )
+                if not result.matched_count:
+                    raise IndexConflict("source_policy_changed")
+                adopted += 1
         for item in retirements:
             target = validate_retirement(item, report, database)
             with manager.guard(target, connection):
@@ -779,4 +931,4 @@ def apply_inventory(report, database, connection):
                 if not result.matched_count:
                     raise IndexConflict("legacy_configuration_changed")
                 retired += 1
-    return ImportResult(applied, skipped, retired)
+    return ImportResult(applied, skipped, retired, adopted)
