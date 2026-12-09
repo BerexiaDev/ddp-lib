@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.2 - 2026-12-09
+
+Upgrades from installs older than KAN-20. No new dependencies.
+
+- The I06 inventory can now adopt legacy source indexes. Before KAN-20 the sync
+  created source indexes without a DDP ownership stamp, so the first full sync
+  after an upgrade failed with "Unmanaged index requires explicit adoption".
+  Prepare approves an index (`selected_source_adoption`) only when it is valid
+  and ready, has no stamp, has one owner, and has exactly the name and
+  definition the reference's source policy binds. Apply records it in
+  `references.source_index_adoptions`, still with no DDL.
+- `source_entries` marks such a recorded, still-identical index for adoption;
+  the next reconcile or full reload checks the definition again and stamps it.
+  Without a record, behaviour is unchanged.
+- `ImportResult` reports `adopted`. `source_index_adoptions` is protected from
+  API edits.
+
 ## 0.3.1 - 2026-12-07
 
 Fixes from the KAN-20 end-to-end tests. No new dependencies.
