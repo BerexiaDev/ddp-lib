@@ -75,7 +75,7 @@ def test_abort_in_the_route_keeps_its_code(client):
     assert response.get_json()["message"].startswith("Rule not found.")  # flask-restx appends a URL hint
 
 
-# --- ACAPSDK-55 LIB-SECURITY: S-2, S-3 -------------------------------------------
+# --- ACAPSDK-55 LIB-SECURITY: S-2, S-3, S-5b -------------------------------------------
 
 import hashlib
 import json
@@ -128,6 +128,41 @@ def test_none_roles_means_any_authenticated_user(decorator):
     for role in ROLES:
         with _as(role):
             assert client.get("/open", headers=HEADERS).status_code == 200, role
+
+
+@pytest.mark.parametrize("path", ["/x/swagger/y", "/swagger-thing", "/rules/executions/TESTswaggerEXEC"])
+def test_a_protected_path_containing_swagger_is_not_skipped(path):
+    client = _app_with(**{path: token_required(["ADMIN"])})
+    assert client.get(path).status_code == 401
+    with _as("ADMIN"):
+        assert client.get(path, headers=HEADERS).status_code == 200
+    with _as("DATA_STEWARD"):
+        assert client.get(path, headers=HEADERS).status_code == 403
+
+
+def test_swagger_docs_stay_public_on_a_blueprint_api():
+    # Same shape as the services: one Api on a blueprint, no prefix, protected resources.
+    app = Flask(__name__)
+    bp = Blueprint("docs", __name__)
+    api = Api(bp)
+
+    @api.route("/thing")
+    class Thing(Resource):
+        @token_required(["ADMIN"])
+        def get(self):
+            return {"done": True}
+
+    app.register_blueprint(bp)
+    client = app.test_client()
+    assert client.get("/swagger.json").status_code == 200
+    assert client.get("/").status_code == 200
+    assert client.get("/thing").status_code == 401
+
+
+def test_options_and_routes_to_skip_are_still_skipped():
+    client = _app_with(**{"/health": token_required(["ADMIN"]), "/ok2": token_required(["ADMIN"])})
+    assert client.get("/health").status_code == 200
+    assert client.options("/ok2").status_code == 200
 
 
 def test_queue_is_admin_only():

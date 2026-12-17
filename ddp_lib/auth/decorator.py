@@ -29,8 +29,9 @@ def token_required(roles=None):
 
         @wraps(f)
         def decorated_function(*args, **kwargs):
-            # Skip authentication for specified routes, swagger, and OPTIONS requests
-            if request.path in ROUTES_TO_SKIP or "swagger" in request.path or request.method == "OPTIONS":
+            # Skip authentication for exact listed routes and OPTIONS. The Swagger docs are flask-restx views
+            # that never use this decorator, so no substring match on the path.
+            if request.path in ROUTES_TO_SKIP or request.method == "OPTIONS":
                 return f(*args, **kwargs)
 
             # Only the token check is guarded: an error raised by the route itself must
