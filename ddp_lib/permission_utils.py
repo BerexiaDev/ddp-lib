@@ -143,6 +143,11 @@ PERMISSION_MATRIX: Dict[AppModuleEnum, Dict[UserActionEnum, List[UserRoleEnum]]]
         UserActionEnum.WRITE.value: [UserRoleEnum.ADMIN.value],
         UserActionEnum.READ.value: [UserRoleEnum.ADMIN.value],
     },
+    # Background job queue (Supervision menu).
+    AppModuleEnum.QUEUE.value: {
+        UserActionEnum.WRITE.value: [UserRoleEnum.ADMIN.value],
+        UserActionEnum.READ.value: [UserRoleEnum.ADMIN.value],
+    },
     AppModuleEnum.PROJECTS.value: {
         UserActionEnum.WRITE.value: [
             UserRoleEnum.ADMIN.value,

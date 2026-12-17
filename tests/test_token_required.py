@@ -73,3 +73,71 @@ def test_abort_in_the_route_keeps_its_code(client):
         response = client.get("/missing", headers=HEADERS)
     assert response.status_code == 404
     assert response.get_json()["message"].startswith("Rule not found.")  # flask-restx appends a URL hint
+
+
+# --- ACAPSDK-55 LIB-SECURITY: S-2, S-3 -------------------------------------------
+
+import hashlib
+import json
+
+from flask import Blueprint
+from loguru import logger
+
+from ddp_lib.enums import AppModuleEnum, UserActionEnum, UserRoleEnum
+from ddp_lib.permission_utils import PERMISSION_MATRIX, get_allowed_roles_for
+
+ROLES = [r.value for r in UserRoleEnum]
+
+
+def _as(role):
+    return patch(AUTH, return_value=({"data": {"id": "u1", "role": role}}, 200))
+
+
+def _app_with(**routes):
+    """One flask-restx Resource per path, each decorated as given."""
+    app = Flask(__name__)
+    api = Api(app)
+    for path, decorator in routes.items():
+        class R(Resource):
+            @decorator
+            def get(self):
+                return {"done": True}
+        api.add_resource(R, path, endpoint=path)
+    return app.test_client()
+
+
+@pytest.mark.parametrize("empty", [[], set(), ()], ids=["list", "set", "tuple"])
+def test_empty_role_collection_denies_every_role_and_is_logged_at_decoration(empty):
+    errors = []
+    sink = logger.add(lambda m: errors.append(str(m)), level="ERROR")
+    try:
+        client = _app_with(**{"/closed": token_required(empty)})
+    finally:
+        logger.remove(sink)
+    assert len(errors) == 1 and "empty role" in errors[0]
+    assert client.get("/closed").status_code == 401
+    for role in ROLES:
+        with _as(role):
+            assert client.get("/closed", headers=HEADERS).status_code == 403, role
+
+
+@pytest.mark.parametrize("decorator", [token_required(), token_required(None)], ids=["no-arg", "None"])
+def test_none_roles_means_any_authenticated_user(decorator):
+    client = _app_with(**{"/open": decorator})
+    assert client.get("/open").status_code == 401
+    for role in ROLES:
+        with _as(role):
+            assert client.get("/open", headers=HEADERS).status_code == 200, role
+
+
+def test_queue_is_admin_only():
+    for action in (UserActionEnum.READ, UserActionEnum.WRITE):
+        assert get_allowed_roles_for(AppModuleEnum.QUEUE, action) == ["ADMIN"]
+
+
+def test_the_rest_of_the_matrix_is_unchanged():
+    # sha256 of the matrix minus QUEUE at 0.0.5.2 (a6cdb1d).
+    rest = {k: v for k, v in PERMISSION_MATRIX.items() if k != AppModuleEnum.QUEUE.value}
+    digest = hashlib.sha256(json.dumps(rest, sort_keys=True).encode()).hexdigest()
+    assert len(rest) == 13
+    assert digest == "346a3e66ce219e481208bbf9fdbb3be6447ba5def49bf7569c9469f1ae53dfe2"

@@ -22,7 +22,11 @@ ROUTES_TO_SKIP = [
 
 
 def token_required(roles=None):
+    """roles=None admits any authenticated user; any collection, even an empty one, requires the role to be in it."""
     def decorator(f):
+        if roles is not None and not roles:
+            logger.error(f"token_required: empty role list on {f.__qualname__}, every caller will get 403")
+
         @wraps(f)
         def decorated_function(*args, **kwargs):
             # Skip authentication for specified routes, swagger, and OPTIONS requests
@@ -43,7 +47,7 @@ def token_required(roles=None):
                 if token is None:
                     return {"message": "Token is missing"}, 401
 
-                if roles and token.get('role') not in roles:
+                if roles is not None and token.get('role') not in roles:
                     return {"message": "Permission denied"}, 403
             except Exception:
                 # The details go to the log only: they can name internal hosts or queries.
