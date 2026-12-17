@@ -34,6 +34,14 @@ class AuditBlueprint(Blueprint):
 
         super(AuditBlueprint, self).__init__(*args, **kwargs)
         self.after_request(self.after_data_request)
+        # App-wide: covers every request of the app, whatever blueprint or route, not only this one's.
+        self.before_app_request(self._reset_audit_context)
+
+    @staticmethod
+    def _reset_audit_context():
+        # The services push one app context at import, so g outlives a request on that thread.
+        for key in ("table_name", "old_data", "new_data"):
+            g.pop(key, None)
 
     def _is_loggable(self, response) -> bool:
         return request.method in self.log_methods and response.status_code in SUCCESS_STATUS_CODES
