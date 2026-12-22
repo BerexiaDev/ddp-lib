@@ -3,6 +3,7 @@ from ddp_lib.document import Document
 
 class AuditTrail(Document):
     __TABLE__ = "audit_trails"
+    SETS_AUDIT_TABLE = False
 
     _id = None
     collection = None

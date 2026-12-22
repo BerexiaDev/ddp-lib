@@ -10,9 +10,13 @@ from ddp_lib.utils import generate_id
 class Document:
     __TABLE__ = None
     _id = None
+    # Creating a document names its collection as the one the request changes.
+    # False for documents that are only read to serve a request.
+    SETS_AUDIT_TABLE = True
 
     def __init__(self, **kwargs):
-        g.table_name = self.__TABLE__
+        if self.SETS_AUDIT_TABLE:
+            g.table_name = self.__TABLE__
         for k, v in kwargs.items():
             self.__setattr__(k, v)
 

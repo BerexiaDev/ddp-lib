@@ -29,6 +29,11 @@ controls its issuance lifetimes through its service configuration.
 Audit logging accepts actor identifiers in either `id` or `_id`, preferring
 an explicitly supplied `id`; output remains `user.id`.
 
+`AuditBlueprint` logs a successful write only when the request sets `g.table_name`,
+directly or by creating a `Document`. Authentication does not set it. Values stored
+under a secret key (password, token, key...) are masked. Reading the trail requires
+a role allowed to read `AUDIT_LOG`.
+
 ## Validation and release
 
 ```sh

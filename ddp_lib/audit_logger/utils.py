@@ -13,6 +13,31 @@ IGNORE_PATHS = [
     "/api/audit-trails",
 ]
 
+REDACTED = "********"
+SECRET_KEY_PARTS = ("password", "passwd", "pwd", "secret", "apikey", "accesskey", "privatekey",
+                    "connstring", "connectionstring")
+
+
+def is_secret_key(key) -> bool:
+    name = str(key).lower().replace("_", "").replace("-", "")
+    return name.endswith("token") or any(part in name for part in SECRET_KEY_PARTS)
+
+
+def redact_secrets(value):
+    """Copy a value, masking the ones stored under a secret key.
+
+    Empty values and booleans are kept: they only tell whether a secret is set.
+    """
+    if isinstance(value, dict):
+        return {
+            key: REDACTED if is_secret_key(key) and item and not isinstance(item, bool) else redact_secrets(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_secrets(item) for item in value]
+    return value
+
+
 def get_json_body(req: Request) -> Union[list, dict]:
     try:
         body = req.json or {}

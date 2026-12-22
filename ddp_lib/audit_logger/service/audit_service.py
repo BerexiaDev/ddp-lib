@@ -1,4 +1,5 @@
 from ddp_lib.audit_logger.models.audit_trail import AuditTrail
+from ddp_lib.audit_logger.utils import redact_secrets
 from ddp_lib.decorators import catch_exceptions
 from ddp_lib.paginator import Paginator
 from ddp_lib.filters import build_filters
@@ -36,5 +37,13 @@ def get_audit_logs_paginated(args, data):
         ]
     )
 
-    data = [AuditTrail(**entity) for entity in total_items]
+    # Entries written before 0.3.3 may still hold secrets.
+    data = [
+        AuditTrail(**{
+            **entity,
+            "old_value": redact_secrets(entity.get("old_value")),
+            "new_value": redact_secrets(entity.get("new_value")),
+        })
+        for entity in total_items
+    ]
     return Paginator(data, page, per_page, total)

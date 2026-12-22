@@ -2,7 +2,7 @@ from datetime import datetime
 from flask import Blueprint, request, g
 
 from ddp_lib.audit_logger.models.audit_trail import AuditTrail
-from ddp_lib.audit_logger.utils import get_json_body, get_only_changed_values_and_id, get_action, get_primary_key_value
+from ddp_lib.audit_logger.utils import get_json_body, get_only_changed_values_and_id, get_action, get_primary_key_value, redact_secrets
 from ddp_lib.audit_logger.utils import IGNORE_PATHS
 from ddp_lib.auth.user import User
 
@@ -95,12 +95,19 @@ class AuditBlueprint(Blueprint):
 
 
             action = get_action(request.method, response.status_code)
-            auth_token = request.headers.get('Authorization').split(" ")[1]
-            decode_resp = User.decode_auth_token(auth_token)
-            user = User().load({'_id':decode_resp.get("token")})
-            self.create_log(action, table_name, endpoint, new_value=new_data, old_value=old_data, user_info=user.to_dict())
+            self.create_log(action, table_name, endpoint, new_value=new_data, old_value=old_data, user_info=self._get_actor())
 
         return response
+
+    @staticmethod
+    def _get_actor():
+        # Prefer the user authenticated at the start of the request: the token may have
+        # been revoked since (a password change blacklists it).
+        user = g.get("user")
+        if user is None:
+            token = request.headers.get("Authorization", "").partition(" ")[2]
+            user = User().load({"_id": User.decode_auth_token(token).get("token")})
+        return user.to_dict()
 
     def create_log(self, action: str, table_name: str, endpoint: str, new_value=None, old_value=None, user_info=None):
         user_info = user_info if user_info else {"email": "system@email.com", "fullname": "System User"}
@@ -114,8 +121,8 @@ class AuditBlueprint(Blueprint):
               "email": user_info.get("email"),
               "full_name": user_info.get("full_name")
             },
-            "old_value": old_value,
-            "new_value": new_value,
+            "old_value": redact_secrets(old_value),
+            "new_value": redact_secrets(new_value),
             "created_on": datetime.utcnow()
         }
         action = AuditTrail(**audit_log)
