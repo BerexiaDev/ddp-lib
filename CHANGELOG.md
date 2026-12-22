@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.3 - 2026-12-22
+
+Audit trail fixes. No new dependencies.
+
+- Security: secrets (passwords, tokens, keys) are masked before an audit entry is
+  stored, and when older entries are read. A password change used to store the old
+  and the new password in clear text.
+- Security: `POST /audit-trails/search` now requires a token with a role allowed to
+  read `AUDIT_LOG` (ADMIN). It used to answer anonymous requests.
+- Authenticating a request no longer sets `g.table_name` to `users`. Routes that did
+  not set it, including reads sent as POST, were logged as an update of a user. They
+  are no longer logged; a route that must be audited sets `g.table_name` itself.
+- The actor is the user authenticated for the request, so an entry keeps it when the
+  request revokes its own token. A missing `Authorization` header no longer raises.
+
 ## 0.3.2 - 2026-12-09
 
 Upgrades from installs older than KAN-20. No new dependencies.

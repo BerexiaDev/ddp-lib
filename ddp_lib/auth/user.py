@@ -9,6 +9,9 @@ from flask_bcrypt import Bcrypt
 
 class User(Document):
     __TABLE__ = "users"
+    # Every authenticated request loads its user. Without this, requests that do not
+    # set g.table_name would be logged as an update of "users".
+    SETS_AUDIT_TABLE = False
 
     email = None
     password_hash = None
