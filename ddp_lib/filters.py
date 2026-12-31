@@ -34,14 +34,18 @@ def build_filters(filters):
     :return: MongoDB query as a dictionary.
     :raises InvalidFilterError: when a filter is malformed.
     """
+    if filters is None:
+        return {}
     if isinstance(filters, str):
         try:
             filters = json.loads(filters) if filters else []
-        except (TypeError, ValueError):
-            filters = []
+        except ValueError as error:
+            raise InvalidFilterError("Filters must be a JSON list.") from error
 
+    if not isinstance(filters, (list, tuple)):
+        raise InvalidFilterError("Filters must be a list.")
     mongo_query = {}
-    for filter_item in filters or []:
+    for filter_item in filters:
         field_code, condition = _build_condition(filter_item)
         _add_condition(mongo_query, field_code, condition)
     return mongo_query
@@ -61,21 +65,24 @@ def _build_condition(filter_item):
     operator = filter_item.get("operator")
     value = filter_item.get("value")
 
-    if not table_name:
+    if not isinstance(table_name, str) or not table_name.strip():
         raise InvalidFilterError("No table name")
     if not field_code:
         raise InvalidFilterError("No columns name")
     if not isinstance(field_code, str) or not _FIELD_CODE.fullmatch(field_code):
         raise InvalidFilterError("Invalid column name")
-    if not field_type:
+    if not isinstance(field_type, str) or not field_type.strip():
         raise InvalidFilterError("No field type")
-    if not operator:
+    if not isinstance(operator, str) or not operator:
         raise InvalidFilterError("No operator")
     if value != 0 and not value:  # Allow 0 and False as valid values
         raise InvalidFilterError("No value provided.")
 
     if table_name == "users" and field_code == "has_backup":
-        return "backup_id", ({"$ne": None} if value else None)
+        if operator not in ("EQUALS", "NOT EQUALS") or not isinstance(value, bool):
+            raise InvalidFilterError("Backup filters require a boolean comparison.")
+        has_backup = value if operator == "EQUALS" else not value
+        return "backup_id", ({"$ne": None} if has_backup else None)
 
     # The user of an audit entry is embedded in it.
     if table_name == "audit-trails" and field_code in ["full_name", "email"]:
@@ -117,6 +124,8 @@ def _check_scalar(value):
     """An object would let the client send its own Mongo operators."""
     if not isinstance(value, (str, int, float, bool)):
         raise InvalidFilterError("A filter value must be a text, a number or a boolean.")
+    if isinstance(value, str) and not value.strip():
+        raise InvalidFilterError("A filter value cannot be blank.")
 
 
 def _parse_date(operator, value):

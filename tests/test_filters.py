@@ -11,7 +11,7 @@ def item(code, field_type, operator, value, table="populations"):
 
 class BuildFiltersTest(unittest.TestCase):
     def test_no_filter_matches_everything(self):
-        for empty in ([], "[]", "", None, "not json"):
+        for empty in ([], "[]", "", None):
             self.assertEqual(build_filters(empty), {})
 
     def test_accepts_a_json_text(self):
@@ -64,6 +64,8 @@ class BuildFiltersTest(unittest.TestCase):
                          {"backup_id": {"$ne": None}})
         self.assertEqual(build_filters([item("has_backup", "choice", "EQUALS", False, "users")]),
                          {"backup_id": None})
+        self.assertEqual(build_filters([item("has_backup", "choice", "NOT EQUALS", True, "users")]),
+                         {"backup_id": None})
 
     def test_rejects_mongo_operators(self):
         for code in ("$where", "$or", "a.$b", "a..b", "", 5, "name\n"):
@@ -78,6 +80,27 @@ class BuildFiltersTest(unittest.TestCase):
                     item("name", "string", "CONTAINS", ""), item("created_at", "date", "BEFORE", "yesterday")):
             with self.subTest(bad=bad), self.assertRaises(InvalidFilterError):
                 build_filters([bad])
+
+    def test_rejects_blank_strings_including_individual_in_values(self):
+        for operator, value in (("CONTAINS", "  "), ("EQUALS", "\t"), ("IN", ["a", "  "]), ("IN", [""])):
+            with self.subTest(operator=operator, value=value), self.assertRaises(InvalidFilterError):
+                build_filters([item("name", "string", operator, value)])
+
+    def test_malformed_lists_and_special_fields_cannot_skip_validation(self):
+        for filters in (1, {}, "not json", "null", "{}", [item("has_backup", "choice", "EQUALS", {"bad": True}, "users")],
+                        [item("has_backup", "choice", "EQUALS", "false", "users")],
+                        [item("status", ["choice"], "EQUALS", "OK")]):
+            with self.subTest(filters=filters), self.assertRaises(InvalidFilterError):
+                build_filters(filters)
+
+    def test_audit_search_maps_bad_filters_to_a_client_error(self):
+        from ddp_lib.audit_logger.service.audit_service import get_audit_logs_paginated
+
+        for body in (None, [], {"filters": [item("action", "choice", "EQUALS", {})]}):
+            with self.subTest(body=body):
+                response, status = get_audit_logs_paginated({}, body)
+                self.assertEqual(status, 400)
+                self.assertEqual(response["status"], "fail")
 
 
 if __name__ == "__main__":

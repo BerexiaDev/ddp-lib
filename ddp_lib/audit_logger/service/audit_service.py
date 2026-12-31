@@ -2,12 +2,17 @@ from ddp_lib.audit_logger.models.audit_trail import AuditTrail
 from ddp_lib.audit_logger.utils import redact_secrets
 from ddp_lib.decorators import catch_exceptions
 from ddp_lib.paginator import Paginator
-from ddp_lib.filters import build_filters
+from ddp_lib.filters import InvalidFilterError, build_filters
 
 
 @catch_exceptions
 def get_audit_logs_paginated(args, data):
-    query = build_filters(data.get("filters", []))
+    if not isinstance(data, dict):
+        return {"status": "fail", "message": "Audit search requires an object."}, 400
+    try:
+        query = build_filters(data.get("filters", []))
+    except InvalidFilterError as error:
+        return {"status": "fail", "message": str(error)}, 400
 
     if "action" not in query:
         query["action"] = {"$ne": "RETRIEVE"}

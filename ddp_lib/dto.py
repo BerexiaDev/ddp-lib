@@ -133,6 +133,8 @@ class AuditDto:
     audit_pagination = api.model(
         "AuditTrail page",
         {
+            "status": fields.String(),
+            "message": fields.String(),
             "page": fields.Integer,
             "size": fields.Integer,
             "total": fields.Integer,

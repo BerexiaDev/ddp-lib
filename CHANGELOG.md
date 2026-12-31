@@ -12,6 +12,9 @@ List filter fixes (KAN-41). No new dependencies.
   single text used to be split into letters.
 - An unknown operator, a field name with `$` or a value of the wrong kind raises
   `InvalidFilterError` (a `ValueError`), for the caller to answer 400.
+- Malformed JSON, blank text and empty items in a list are invalid. Audit
+  searches return HTTP 400 with an error message for invalid filters. Backup
+  comparisons require a boolean value.
 
 ## 0.3.3 - 2026-12-22
 
