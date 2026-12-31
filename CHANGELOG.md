@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.4 - unreleased
+
+List filter fixes (KAN-41). No new dependencies.
+
+- `build_filters` keeps every filter: two filters on one field (a date range) are
+  combined, where the second one used to replace the first.
+- "Contains" looks for the text as typed. It used to be read as a regular
+  expression, so `a(b` failed and `.` matched anything.
+- "In" on text matches any of the given values, whole and whatever the case. A
+  single text used to be split into letters.
+- An unknown operator, a field name with `$` or a value of the wrong kind raises
+  `InvalidFilterError` (a `ValueError`), for the caller to answer 400.
+- Malformed JSON, blank text and empty items in a list are invalid. Audit
+  searches return HTTP 400 with an error message for invalid filters. Backup
+  comparisons require a boolean value.
+
 ## 0.3.3 - 2026-12-22
 
 Audit trail fixes. No new dependencies.

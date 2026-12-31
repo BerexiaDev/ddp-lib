@@ -112,6 +112,16 @@ class AuditTrailTests(AuthFixture):
         self.assertEqual(self.call("POST", "/api/audit-trails/search").status_code, 403)
         self.trails.aggregate.assert_not_called()
 
+    def test_invalid_search_returns_a_message_without_querying_audit_entries(self):
+        self.as_admin()
+        for filters in ([{"field": None}], "not json"):
+            with self.subTest(filters=filters):
+                response = self.call("POST", "/api/audit-trails/search?page=1&size=10", {"filters": filters})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json.get("status"), "fail")
+                self.assertTrue(response.json.get("message"))
+        self.trails.aggregate.assert_not_called()
+
     def test_search_masks_secrets_of_older_entries(self):
         self.as_admin()
         self.trails.aggregate.return_value = [{
