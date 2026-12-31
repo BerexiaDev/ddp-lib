@@ -2,6 +2,16 @@ import json
 import re
 from datetime import datetime
 
+# A Mongo field path: names separated by dots. An operator ("$where") never matches.
+_FIELD_CODE = re.compile(r"[A-Za-z_][\w-]*(\.[\w-]+)*")
+_DATE_FORMATS = ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d")
+_RANGE_OPERATORS = {"BEFORE": "$lt", "AFTER": "$gt", "LESS THAN": "$lt", "GREATER THAN": "$gt"}
+
+
+class InvalidFilterError(ValueError):
+    """The filters sent by the client cannot be turned into a query."""
+
+
 def get_ids_by_name(collection, name_field, id_field, name_value):
     """
     Fetches the ID corresponding to a given name from a MongoDB collection.
@@ -17,97 +27,118 @@ def get_ids_by_name(collection, name_field, id_field, name_value):
 
 def build_filters(filters):
     """
-    Converts the filters object into a MongoDB query.
+    Converts the filters object into a MongoDB query. Every filter must match (AND),
+    including several filters on the same field.
 
     :param filters: Array containing filter information.
     :return: MongoDB query as a dictionary.
+    :raises InvalidFilterError: when a filter is malformed.
     """
-    mongo_query = {}
-
     if isinstance(filters, str):
         try:
             filters = json.loads(filters) if filters else []
         except (TypeError, ValueError):
             filters = []
 
-    for filter_item in filters:
-        # Extract filter components
-        table_name, field_info = filter_item.get("field", [None, {}])
-        field_code = field_info.get("code", None)
-        field_type = field_info.get("type", None)
-        operator = filter_item.get("operator", None)
-        value = filter_item.get("value", None)
-
-        if not table_name:
-            raise ValueError("No table name")
-        if not field_code:
-            raise ValueError("No columns name")
-        if not field_type:
-            raise ValueError("No field type")
-        if not operator:
-            raise ValueError("No operator")
-        if value != 0 and not value:  # Allow 0 as a valid value
-            raise ValueError("No value provided.")
-
-        # Handle audit_trails with user fullname or email search
-        if table_name == "audit-trails" and field_code in ["full_name", "email"]:
-            mongo_query[f"user.{field_code}"] = _build_query_for_operator(operator, value)
-            continue
-
-        if table_name == "users" and field_code == "has_backup":
-            if table_name == "users" and field_code == "has_backup":
-                mongo_query["backup_id"] = {"$ne": None} if value else None
-                continue
-
-        # Handle date-specific operators
-        if operator in ["BEFORE", "AFTER"]:
-            if not isinstance(value, (str)):
-                raise ValueError(
-                    f"Value for '{operator}' operator must be a date string."
-                )
-                
-            value_datetime = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
-
-            if operator == "BEFORE":
-                mongo_query[field_code] = {"$lt": value_datetime}
-            elif operator == "AFTER":
-                mongo_query[field_code] = {"$gt": value_datetime}
-
-        elif operator == "EQUALS":
-            mongo_query[field_code] = value
-        elif operator == "NOT EQUALS":
-            mongo_query[field_code] = {"$ne": value}
-        elif operator == "CONTAINS":
-            if not isinstance(value, str):
-                raise ValueError("Value for 'CONTAINS' operator must be a string.")
-            mongo_query[field_code] = {"$regex": value, "$options": "i"}
-        elif operator == "IN":
-            regex_query = [re.compile(v, re.IGNORECASE) for v in value]
-            mongo_query[field_code] = {"$in": regex_query}
-        elif operator == "GREATER THAN":
-            mongo_query[field_code] = {"$gt": value}
-        elif operator == "LESS THAN":
-            mongo_query[field_code] = {"$lt": value}
-        else:
-            raise ValueError(f"Unsupported operator: {operator}")
-
+    mongo_query = {}
+    for filter_item in filters or []:
+        field_code, condition = _build_condition(filter_item)
+        _add_condition(mongo_query, field_code, condition)
     return mongo_query
 
 
-def _build_query_for_operator(operator, value):
-    """
-    Helper function to build query based on operator for user fields in audit_trails
-    """
+def _build_condition(filter_item):
+    """Return the Mongo field of one filter and the condition on it."""
+    if not isinstance(filter_item, dict):
+        raise InvalidFilterError("A filter must be an object.")
+    field = filter_item.get("field")
+    if not isinstance(field, (list, tuple)) or len(field) != 2 or not isinstance(field[1], dict):
+        raise InvalidFilterError("A filter field must hold a table name and a column.")
+
+    table_name, field_info = field
+    field_code = field_info.get("code")
+    field_type = field_info.get("type")
+    operator = filter_item.get("operator")
+    value = filter_item.get("value")
+
+    if not table_name:
+        raise InvalidFilterError("No table name")
+    if not field_code:
+        raise InvalidFilterError("No columns name")
+    if not isinstance(field_code, str) or not _FIELD_CODE.fullmatch(field_code):
+        raise InvalidFilterError("Invalid column name")
+    if not field_type:
+        raise InvalidFilterError("No field type")
+    if not operator:
+        raise InvalidFilterError("No operator")
+    if value != 0 and not value:  # Allow 0 and False as valid values
+        raise InvalidFilterError("No value provided.")
+
+    if table_name == "users" and field_code == "has_backup":
+        return "backup_id", ({"$ne": None} if value else None)
+
+    # The user of an audit entry is embedded in it.
+    if table_name == "audit-trails" and field_code in ["full_name", "email"]:
+        field_code = f"user.{field_code}"
+
+    return field_code, _build_query_for_operator(operator, value, field_type)
+
+
+def _build_query_for_operator(operator, value, field_type="string"):
+    """Return the Mongo condition of one operator."""
+    if operator == "IN":
+        # Links saved before 0.3.4 hold a single text instead of a list.
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            _check_scalar(item)
+        if field_type != "string":
+            return {"$in": values}
+        # One of these texts, whatever the case.
+        return {"$in": [re.compile(f"^{re.escape(str(item).strip())}$", re.IGNORECASE) for item in values]}
+
+    _check_scalar(value)
     if operator == "EQUALS":
         return value
-    elif operator == "NOT EQUALS":
+    if operator == "NOT EQUALS":
         return {"$ne": value}
-    elif operator == "CONTAINS":
+    if operator == "CONTAINS":
         if not isinstance(value, str):
-            raise ValueError("Value for 'CONTAINS' operator must be a string.")
-        return {"$regex": value, "$options": "i"}
-    elif operator == "IN":
-        regex_query = [re.compile(v, re.IGNORECASE) for v in value]
-        return {"$in": regex_query}
-    else:
-        raise ValueError(f"Unsupported operator for user fields: {operator}")
+            raise InvalidFilterError("Value for 'CONTAINS' operator must be a string.")
+        # The user types a text, not a regular expression.
+        return {"$regex": re.escape(value.strip()), "$options": "i"}
+    if operator in ("BEFORE", "AFTER"):
+        return {_RANGE_OPERATORS[operator]: _parse_date(operator, value)}
+    if operator in ("GREATER THAN", "LESS THAN"):
+        return {_RANGE_OPERATORS[operator]: value}
+    raise InvalidFilterError(f"Unsupported operator: {operator}")
+
+
+def _check_scalar(value):
+    """An object would let the client send its own Mongo operators."""
+    if not isinstance(value, (str, int, float, bool)):
+        raise InvalidFilterError("A filter value must be a text, a number or a boolean.")
+
+
+def _parse_date(operator, value):
+    if isinstance(value, str):
+        for date_format in _DATE_FORMATS:
+            try:
+                return datetime.strptime(value, date_format)
+            except ValueError:
+                continue
+    raise InvalidFilterError(f"Value for '{operator}' operator must be a date string.")
+
+
+def _add_condition(mongo_query, field_code, condition):
+    """Add a condition without replacing the ones already set on the same field."""
+    if field_code not in mongo_query:
+        mongo_query[field_code] = condition
+        return
+    current = mongo_query[field_code]
+    ranges = set(_RANGE_OPERATORS.values())
+    if (isinstance(current, dict) and isinstance(condition, dict)
+            and set(current) <= ranges and set(condition) <= ranges
+            and not set(current) & set(condition)):
+        current.update(condition)
+        return
+    mongo_query.setdefault("$and", []).append({field_code: condition})
